@@ -116,8 +116,9 @@ async function keptByAnotherObligation(tx: Db, lease: LeaseRow): Promise<string 
   if (await nativeWorkspaceExportPendingForLease(tx, lease)) return "workspace_export_pending";
   if (!(await allowLegacyShutdownWorkspaceCleanup(tx, lease))) return "legacy_shutdown_fence";
   // One provider resource id names one physical sandbox; another live lease
-  // on it still owns that sandbox.
-  if (lease.provider && lease.providerLeaseId) {
+  // on it still owns that sandbox. An ssh lease id names a host and path that
+  // every run there shares, and holds no provider resource.
+  if (lease.provider && lease.providerLeaseId && lease.provider !== "ssh") {
     const [other] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
       ne(environmentLeases.id, lease.id), eq(environmentLeases.provider, lease.provider),
       eq(environmentLeases.providerLeaseId, lease.providerLeaseId),

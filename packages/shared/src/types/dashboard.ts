@@ -14,6 +14,12 @@ export interface DashboardRunActivityDay {
    */
   recovered: number;
   other: number;
+  /**
+   * Runs the server stopped because their issue was reassigned
+   * (`cancelled` with `issue_reassigned`). Already counted in `other` and
+   * `total`; the success rate leaves them out because the handoff succeeded.
+   */
+  handedOff?: number;
   total: number;
   /**
    * Per-error-code breakdown of the (true) `failed` count for the day, so a

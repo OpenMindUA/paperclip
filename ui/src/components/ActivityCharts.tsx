@@ -16,7 +16,7 @@ function formatDayLabel(dateStr: string): string {
 }
 
 function emptyRunDay(date: string): DashboardRunActivityDay {
-  return { date, succeeded: 0, failed: 0, recovered: 0, other: 0, total: 0, failedByErrorCode: {} };
+  return { date, succeeded: 0, failed: 0, recovered: 0, other: 0, handedOff: 0, total: 0, failedByErrorCode: {} };
 }
 
 const runSegmentColors = {
@@ -106,6 +106,7 @@ function aggregateRuns(runs: readonly HeartbeatRun[] = []): DashboardRunActivity
       entry.failedByErrorCode[code] = (entry.failedByErrorCode[code] ?? 0) + 1;
     } else {
       entry.other++;
+      if (run.status === "cancelled" && run.errorCode === "issue_reassigned") entry.handedOff = (entry.handedOff ?? 0) + 1;
     }
     entry.total++;
   }
@@ -309,11 +310,13 @@ export function SuccessRateChart(props: RunChartProps) {
           // Recovered runs ultimately succeeded, so they count toward the rate
           // rather than dragging it down as failures.
           const effectiveSucceeded = entry.succeeded + entry.recovered;
-          const rate = entry.total > 0 ? effectiveSucceeded / entry.total : 0;
-          const color = entry.total === 0 ? undefined : rate >= 0.8 ? "var(--status-task-icon-done)" : rate >= 0.5 ? "var(--hex-eab308)" : "var(--status-task-icon-blocked)";
+          // A run stopped by its own handoff did its job; it is not a failure.
+          const rated = entry.total - (entry.handedOff ?? 0);
+          const rate = rated > 0 ? effectiveSucceeded / rated : 0;
+          const color = rated <= 0 ? undefined : rate >= 0.8 ? "var(--status-task-icon-done)" : rate >= 0.5 ? "var(--hex-eab308)" : "var(--status-task-icon-blocked)";
           return (
-            <div key={day} className="flex-1 h-full flex flex-col justify-end" title={`${day}: ${entry.total > 0 ? Math.round(rate * 100) : 0}% (${effectiveSucceeded}/${entry.total})`}>
-              {entry.total > 0 ? (
+            <div key={day} className="flex-1 h-full flex flex-col justify-end" title={`${day}: ${rated > 0 ? Math.round(rate * 100) : 0}% (${effectiveSucceeded}/${rated})`}>
+              {rated > 0 ? (
                 <div style={{ height: `${rate * 100}%`, minHeight: 2, backgroundColor: color }} />
               ) : (
                 <div className="bg-muted/30 rounded-sm" style={{ height: 2 }} />

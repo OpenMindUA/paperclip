@@ -13,6 +13,7 @@ export {
   describeClaudeFailure,
   isClaudeMaxTurnsResult,
   isClaudeProviderQuotaError,
+  isClaudeSpendLimitError,
   isClaudeRefusalResult,
   isClaudeUnknownSessionError,
 } from "./parse.js";

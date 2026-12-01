@@ -25,6 +25,11 @@ describe("classifyAdapterFailureForRecovery", () => {
     expect(classifyContinuationFailure(unknown as never).kind).toBe("transient_infra");
     expect(isConfigurationIncompleteFailedRun(unknown)).toBe(false);
   });
+  it("does not retry a claude spend limit", () => {
+    const run = { errorCode: "claude_spend_limit", error: "You've hit your monthly spend limit", resultJson: null };
+    expect(classifyAdapterFailureForRecovery(run)).toBeNull();
+    expect(classifyContinuationFailure(run as never)).toMatchObject({ kind: "non_retryable", maxAttempts: 0 });
+  });
   it("retries a continuation whose host lost the controller lease before dispatch", () => {
     expect(classifyContinuationFailure({ errorCode: "controller_lease_lost", error: "Legacy controller lease lost", resultJson: null } as never))
       .toMatchObject({ kind: "transient_infra", maxAttempts: 3 });

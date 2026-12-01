@@ -552,6 +552,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "adapter_engine_unavailable",
   "agent_not_invokable",
   "agent_not_found",
+  // A spend cap does not lift on a retry; the run stays failed until the cap does.
+  "claude_spend_limit",
   "budget_blocked",
   "budget_exhausted",
   "issue_paused",

@@ -5,6 +5,7 @@ import {
   detectClaudeLoginRequired,
   extractClaudeRetryNotBefore,
   isClaudeProviderQuotaError,
+  isClaudeSpendLimitError,
   isClaudeTransientUpstreamError,
   isClaudePoisonedPreviousMessageIdError,
   isClaudeRefusalResult,
@@ -579,5 +580,29 @@ describe("interrupted Claude accounting", () => {
     expect(parsed.usage).toEqual({ inputTokens: 35, cachedInputTokens: 40, outputTokens: 9 });
     expect(parsed.usageBasis).toBe("per_run");
     expect(parsed.costUsd).toBeNull();
+  });
+});
+
+describe("isClaudeSpendLimitError", () => {
+  it.each([
+    "You've hit your monthly spend limit",
+    "You've hit your monthly usage limit",
+    "You’ve hit your monthly spend limit · resets Dec 1",
+    "Monthly spend limit reached. Try again later.",
+    "You've hit your org's monthly spend limit · your session limit resets 4pm (America/Chicago)",
+  ])("treats %j as a spend limit, neither provider quota nor transient", (errorMessage) => {
+    expect(isClaudeSpendLimitError({ errorMessage })).toBe(true);
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(false);
+    expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
+  });
+
+  it("leaves session, weekly and rate-limit failures to their own classifiers", () => {
+    for (const errorMessage of [
+      "You've hit your session limit - resets at 4pm (America/Chicago).",
+      "Weekly limit reached",
+      "429 rate limit, try again later",
+    ]) {
+      expect(isClaudeSpendLimitError({ errorMessage })).toBe(false);
+    }
   });
 });

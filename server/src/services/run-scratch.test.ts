@@ -1,11 +1,14 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
+import fsSync from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HEARTBEAT_RUN_SCRATCH_MARKER,
   buildHeartbeatRunScratchEnv,
   cleanupHeartbeatRunScratch,
+  findRunScratchProcesses,
   prepareHeartbeatRunScratch,
   sweepOrphanedRunScratch,
   type HeartbeatRunScratch,
@@ -27,6 +30,21 @@ afterEach(async () => {
   );
   cleanupDirs.clear();
 });
+
+/** Gone, or a zombie awaiting reap (kill(pid, 0) still succeeds for one). */
+async function expectStopped(pid: number): Promise<void> {
+  const state = () => {
+    try {
+      return fsSync.readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /, "")[0];
+    } catch {
+      return null;
+    }
+  };
+  for (let i = 0; i < 50 && state() !== null && state() !== "Z"; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  expect([null, "Z"]).toContain(state());
+}
 
 describe("heartbeat run scratch cleanup", () => {
   it("removes only a marked run-owned scratch directory", async () => {
@@ -123,6 +141,246 @@ describe("heartbeat run scratch cleanup", () => {
     expect(result.env.TEMP).toBe(scratch.dir);
     expect(result.env.TMP).toBe(scratch.dir);
     expect(result.tempKeysApplied).toEqual(["TEMP", "TMP"]);
+  });
+
+  it.skipIf(process.platform !== "linux")(
+    "stops a detached grandchild that still writes into the scratch dir before removing it",
+    async () => {
+      const scratch = await trackScratch(await prepareHeartbeatRunScratch({
+        companyId: "company-1",
+        agentId: "agent-1",
+        runId: "run-grandchild",
+      }));
+      const outFile = path.join(scratch.dir, "ticks.txt");
+      // setsid + nohup: the job leaves the run's process group, as a Claude
+      // Code Bash tool job does. The shell exits at once; the writer lives on.
+      const launcher = spawn(
+        "sh",
+        ["-c", `setsid nohup sh -c 'while :; do echo t >> "${outFile}"; sleep 0.1; done' >/dev/null 2>&1 & echo $!`],
+        { env: { ...process.env, PAPERCLIP_RUN_SCRATCH_DIR: scratch.dir }, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      let launcherOut = "";
+      launcher.stdout.on("data", (chunk) => { launcherOut += chunk; });
+      await new Promise((resolve) => launcher.once("close", resolve));
+      // $! is the writer: setsid and nohup exec in place, so the pid stays.
+      const writer = Number(launcherOut.trim());
+      try {
+        expect(writer).toBeGreaterThan(1);
+        // The writer is alive and writing before the run ends.
+        for (let i = 0; i < 50 && !(await fs.readFile(outFile, "utf8").catch(() => "")).includes("t"); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        expect(await fs.readFile(outFile, "utf8")).toContain("t");
+        expect(findRunScratchProcesses(scratch.dir)).toContain(writer);
+
+        const result = await cleanupHeartbeatRunScratch({ scratch });
+
+        expect(result).toEqual({ removed: true, dir: scratch.dir });
+        expect(findRunScratchProcesses(scratch.dir)).toEqual([]);
+        await expectStopped(writer);
+        await expect(fs.stat(scratch.dir)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        // By pid, not by a scan: the scan is what may be failing.
+        if (writer > 1) try { process.kill(writer, "SIGKILL"); } catch { /* gone */ }
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")("does not touch a process whose scratch dir only shares a prefix", async () => {
+    const mine = await trackScratch(await prepareHeartbeatRunScratch({ companyId: "c", agentId: "a", runId: "run-mine" }));
+    const otherDir = `${mine.dir}-other`;
+    const bystander = spawn("sleep", ["30"], {
+      env: { ...process.env, PAPERCLIP_RUN_SCRATCH_DIR: otherDir },
+      stdio: "ignore",
+    });
+    const kill = vi.spyOn(process, "kill");
+    try {
+      for (let i = 0; i < 50 && !findRunScratchProcesses(otherDir).includes(bystander.pid!); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(findRunScratchProcesses(otherDir)).toContain(bystander.pid);
+      expect(await cleanupHeartbeatRunScratch({ scratch: mine })).toEqual({ removed: true, dir: mine.dir });
+      expect(kill.mock.calls.filter(([pid]) => pid === bystander.pid)).toEqual([]);
+    } finally {
+      kill.mockRestore();
+      bystander.kill("SIGKILL");
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("matches a non-ASCII scratch path", async () => {
+    const dir = "/tmp/paperclip-тести-scratch";
+    const child = spawn("sleep", ["30"], { env: { ...process.env, PAPERCLIP_RUN_SCRATCH_DIR: dir }, stdio: "ignore" });
+    try {
+      for (let i = 0; i < 50 && !findRunScratchProcesses(dir).includes(child.pid!); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(findRunScratchProcesses(dir)).toContain(child.pid);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("keeps the scratch dir when /proc cannot be scanned", async () => {
+    const scratch = await trackScratch(await prepareHeartbeatRunScratch({ companyId: "c", agentId: "a", runId: "run-noproc" }));
+    const spy = vi.spyOn(fsSync, "readdirSync").mockImplementation(() => {
+      throw new Error("EACCES");
+    });
+    try {
+      const result = await cleanupHeartbeatRunScratch({ scratch });
+      expect(result).toEqual({ removed: false, dir: scratch.dir, reason: "scratch_scan_failed" });
+    } finally {
+      spy.mockRestore();
+    }
+    await expect(fs.stat(scratch.dir)).resolves.toBeTruthy();
+  });
+
+  it.skipIf(process.platform !== "linux")("keeps the scratch dir when an environ read fails unexpectedly", async () => {
+    const scratch = await trackScratch(await prepareHeartbeatRunScratch({ companyId: "c", agentId: "a", runId: "run-emfile" }));
+    const spy = vi.spyOn(fsSync, "readFileSync").mockImplementation(() => {
+      throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+    });
+    try {
+      const result = await cleanupHeartbeatRunScratch({ scratch });
+      expect(result).toEqual({ removed: false, dir: scratch.dir, reason: "scratch_scan_failed" });
+    } finally {
+      spy.mockRestore();
+    }
+    await expect(fs.stat(scratch.dir)).resolves.toBeTruthy();
+  });
+
+  it.skipIf(process.platform !== "linux")("keeps the scratch dir when a process outlives SIGKILL", { timeout: 10_000 }, async () => {
+    const scratch = await trackScratch(await prepareHeartbeatRunScratch({ companyId: "c", agentId: "a", runId: "run-survivor" }));
+    const survivor = spawn("sleep", ["30"], { env: { ...process.env, PAPERCLIP_RUN_SCRATCH_DIR: scratch.dir }, stdio: "ignore" });
+    // Signals are swallowed, as for a process stuck in uninterruptible sleep.
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      for (let i = 0; i < 50 && !findRunScratchProcesses(scratch.dir).includes(survivor.pid!); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const result = await cleanupHeartbeatRunScratch({ scratch });
+      expect(result).toEqual({ removed: false, dir: scratch.dir, reason: "scratch_process_alive" });
+    } finally {
+      kill.mockRestore();
+      survivor.kill("SIGKILL");
+    }
+    await expect(fs.stat(scratch.dir)).resolves.toBeTruthy();
+  });
+
+  it.skipIf(process.platform !== "linux")("stops a process the first scan missed", async () => {
+    const scratch = await trackScratch(await prepareHeartbeatRunScratch({ companyId: "c", agentId: "a", runId: "run-late" }));
+    const late = spawn("sleep", ["30"], { env: { ...process.env, PAPERCLIP_RUN_SCRATCH_DIR: scratch.dir }, stdio: "ignore" });
+    try {
+      for (let i = 0; i < 50 && !findRunScratchProcesses(scratch.dir).includes(late.pid!); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      // The first /proc listing comes back empty, as when the process was forked after it.
+      const spy = vi.spyOn(fsSync, "readdirSync").mockReturnValueOnce([] as never);
+      try {
+        expect(await cleanupHeartbeatRunScratch({ scratch })).toEqual({ removed: true, dir: scratch.dir });
+      } finally {
+        spy.mockRestore();
+      }
+      await expectStopped(late.pid!);
+    } finally {
+      late.kill("SIGKILL");
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("sends SIGTERM before SIGKILL to a pid that appears during the grace", { timeout: 15_000 }, async () => {
+    const scratch = await trackScratch(await prepareHeartbeatRunScratch({ companyId: "c", agentId: "a", runId: "run-late-grace" }));
+    const env = { ...process.env, PAPERCLIP_RUN_SCRATCH_DIR: scratch.dir };
+    // Ignores SIGTERM, so the grace runs out and it gets SIGKILL.
+    const stubborn = spawn("sh", ["-c", "trap '' TERM; exec sleep 30"], { env, stdio: "ignore" });
+    let late: ReturnType<typeof spawn> | undefined;
+    const signals: Array<[number, string]> = [];
+    const realKill = process.kill.bind(process);
+    const kill = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+      signals.push([pid, String(signal)]);
+      // Forked while the grace for `stubborn` runs: first seen by the wait, not by the round's scan.
+      if (pid === stubborn.pid && signal === "SIGTERM" && !late) late = spawn("sleep", ["30"], { env, stdio: "ignore" });
+      return realKill(pid, signal);
+    }) as typeof process.kill);
+    try {
+      for (let i = 0; i < 50 && !findRunScratchProcesses(scratch.dir).includes(stubborn.pid!); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(await cleanupHeartbeatRunScratch({ scratch })).toEqual({ removed: true, dir: scratch.dir });
+      const lateSignals = signals.filter(([pid]) => pid === late?.pid).map(([, signal]) => signal);
+      expect(lateSignals[0]).toBe("SIGTERM");
+    } finally {
+      kill.mockRestore();
+      stubborn.kill("SIGKILL");
+      late?.kill("SIGKILL");
+    }
+  });
+
+  describe.skipIf(process.platform !== "linux")("environ unreadable (EACCES)", () => {
+    /** `hiddenScans`: /proc listings that leave the pid out first, as for a process forked later. */
+    async function cleanupWithUnreadable(uid: number, hiddenScans = 0) {
+      const scratch = await trackScratch(await prepareHeartbeatRunScratch({ companyId: "c", agentId: "a", runId: `run-uid-${uid}` }));
+      const other = spawn("sleep", ["30"], { stdio: "ignore" });
+      const realRead = fsSync.readFileSync;
+      const spy = vi.spyOn(fsSync, "readFileSync").mockImplementation(((file: fsSync.PathOrFileDescriptor, options?: unknown) => {
+        if (file === `/proc/${other.pid}/environ`) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+        if (file === `/proc/${other.pid}/status`) return `Name:\tsleep\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`;
+        return realRead(file, options as never);
+      }) as typeof fsSync.readFileSync);
+      const realReaddir = fsSync.readdirSync;
+      let listings = 0;
+      const dirSpy = vi.spyOn(fsSync, "readdirSync").mockImplementation(((dir: fsSync.PathLike) => {
+        const entries = realReaddir(dir) as string[];
+        return listings++ < hiddenScans ? entries.filter((entry) => entry !== String(other.pid)) : entries;
+      }) as typeof fsSync.readdirSync);
+      try {
+        return { scratch, result: await cleanupHeartbeatRunScratch({ scratch }) };
+      } finally {
+        dirSpy.mockRestore();
+        spy.mockRestore();
+        other.kill("SIGKILL");
+      }
+    }
+
+    it("keeps the dir when the process is of our uid", async () => {
+      const { scratch, result } = await cleanupWithUnreadable(process.getuid!());
+      expect(result).toEqual({ removed: false, dir: scratch.dir, reason: "scratch_scan_failed" });
+      await expect(fs.stat(scratch.dir)).resolves.toBeTruthy();
+    });
+
+    it("keeps the dir when such a process first shows up on a later scan", async () => {
+      const { scratch, result } = await cleanupWithUnreadable(process.getuid!(), 1);
+      expect(result).toEqual({ removed: false, dir: scratch.dir, reason: "scratch_scan_failed" });
+      await expect(fs.stat(scratch.dir)).resolves.toBeTruthy();
+    });
+
+    it("skips a process of another uid", async () => {
+      const { scratch, result } = await cleanupWithUnreadable(process.getuid!() + 1);
+      expect(result).toEqual({ removed: true, dir: scratch.dir });
+    });
+
+    it("skips a zombie of our uid that nobody reaps", async () => {
+      const scratch = await trackScratch(await prepareHeartbeatRunScratch({ companyId: "c", agentId: "a", runId: "run-zombie" }));
+      // The child exits at once; its parent execs into sleep and never waits for it.
+      const parent = spawn("sh", ["-c", "sh -c 'exit 0' & exec sleep 30"], { stdio: "ignore" });
+      try {
+        let zombie: number | undefined;
+        for (let i = 0; i < 50 && zombie === undefined; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          zombie = fsSync.readdirSync("/proc").filter((entry) => /^\d+$/.test(entry)).map(Number).find((pid) => {
+            try {
+              const status = fsSync.readFileSync(`/proc/${pid}/status`, "utf8");
+              return /^State:\s+Z/m.test(status) && new RegExp(`^PPid:\\s+${parent.pid}$`, "m").test(status);
+            } catch {
+              return false;
+            }
+          });
+        }
+        expect(zombie).toBeDefined();
+
+        expect(await cleanupHeartbeatRunScratch({ scratch })).toEqual({ removed: true, dir: scratch.dir });
+      } finally {
+        parent.kill("SIGKILL");
+      }
+    });
   });
 });
 

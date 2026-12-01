@@ -1,4 +1,5 @@
 import type { Dirent } from "node:fs";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -28,7 +29,7 @@ export interface HeartbeatRunScratchEnvResult {
 
 export type HeartbeatRunScratchCleanupResult =
   | { removed: true; dir: string }
-  | { removed: false; dir: string; reason: "missing" | "unmarked" | "owner_mismatch" | "process_group_alive" };
+  | { removed: false; dir: string; reason: "missing" | "unmarked" | "owner_mismatch" | "process_group_alive" | "scratch_process_alive" | "scratch_scan_failed" };
 
 const TEMP_ENV_KEYS = ["TMPDIR", "TEMP", "TMP"] as const;
 const ISSUE_SEGMENT_MAX_CHARS = 32;
@@ -123,6 +124,151 @@ export function buildHeartbeatRunScratchEnv(
   return { env, tempKeysApplied };
 }
 
+const SCRATCH_ENV_KEY = "PAPERCLIP_RUN_SCRATCH_DIR";
+const DESCENDANT_TERM_GRACE_MS = 2_000;
+const DESCENDANT_POLL_MS = 100;
+/** Consecutive empty scans before the dir counts as free. */
+const QUIET_SCANS = 3;
+/** TERM/KILL rounds before a process that keeps spawning counts as alive. */
+const TERMINATE_ROUNDS = 3;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Whether `pid` carries this run's scratch dir. "unreadable": a process of our
+ * uid whose environ the kernel refused (dumpable off, or mid-exec), so it may
+ * be ours. Other uids are out of scope, and so is a zombie: the kernel refuses
+ * its environ too, but it has exited and writes nothing. Throws on an
+ * unexpected read error.
+ */
+function classifyPid(pid: number, needle: string): "match" | "unreadable" | null {
+  try {
+    return fsSync.readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(needle) ? "match" : null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ESRCH") return null; // exited
+    if (code !== "EACCES" && code !== "EPERM") throw error;
+    const status = readStatus(pid);
+    return status && !status.exited && status.uid === process.getuid?.() ? "unreadable" : null;
+  }
+}
+
+/** One /proc pass. Throws if /proc cannot be listed or a read fails unexpectedly. */
+function scanRunScratch(scratchDir: string): { pids: number[]; unreadable: number[] } {
+  const needle = `${SCRATCH_ENV_KEY}=${scratchDir}`;
+  const pids: number[] = [];
+  const unreadable: number[] = [];
+  for (const entry of fsSync.readdirSync("/proc")) {
+    if (!/^[1-9][0-9]*$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid) continue;
+    const kind = classifyPid(pid, needle);
+    if (kind === "match") pids.push(pid);
+    else if (kind === "unreadable") unreadable.push(pid);
+  }
+  return { pids, unreadable };
+}
+
+/** Real uid and zombie/dead state from /proc/<pid>/status; null if the process is gone. */
+function readStatus(pid: number): { uid: number; exited: boolean } | null {
+  try {
+    const status = fsSync.readFileSync(`/proc/${pid}/status`, "utf8");
+    const uid = /^Uid:\s+(\d+)/m.exec(status)?.[1];
+    if (uid === undefined) throw new Error(`no Uid line in /proc/${pid}/status`);
+    return { uid: Number(uid), exited: /^State:\s+[ZX]/m.test(status) };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ESRCH") return null;
+    throw error;
+  }
+}
+
+/**
+ * Pids (other than ours) whose environment carries this run's scratch dir.
+ * The env is inherited through fork/exec and survives `setsid`, `nohup` and a
+ * reparent to init, so it finds jobs that left the run's process group. Linux
+ * only; processes that cleared their env are not seen.
+ * Throws if /proc cannot be listed: an unreadable /proc is not an empty one.
+ */
+export function findRunScratchProcesses(scratchDir: string): number[] {
+  if (process.platform !== "linux") return [];
+  return scanRunScratch(scratchDir).pids;
+}
+
+/**
+ * Matches, or [] only after QUIET_SCANS scans in a row with no match: one scan
+ * misses a process inside execve and a child forked after /proc was listed.
+ * A pid of our uid with an unreadable environ, seen on any scan, is rechecked
+ * by pid until it is readable or gone; still unreadable QUIET_SCANS checks in a
+ * row, it throws. Rechecking by pid keeps other processes' exec churn from
+ * holding the scan open.
+ */
+async function quietScan(scratchDir: string): Promise<number[]> {
+  if (process.platform !== "linux") return [];
+  const needle = `${SCRATCH_ENV_KEY}=${scratchDir}`;
+  const pending = new Map<number, number>(); // pid -> consecutive unreadable checks
+  const note = (pid: number) => {
+    const n = (pending.get(pid) ?? 0) + 1;
+    if (n >= QUIET_SCANS) throw new Error(`environ of pid ${pid} (our uid) stays unreadable`);
+    pending.set(pid, n);
+  };
+  for (let i = 0; i < QUIET_SCANS || pending.size > 0; i++) {
+    if (i > 0) await sleep(DESCENDANT_POLL_MS);
+    if (i < QUIET_SCANS) {
+      const scan = scanRunScratch(scratchDir);
+      if (scan.pids.length > 0) return scan.pids;
+      for (const pid of pending.keys()) if (!scan.unreadable.includes(pid)) pending.delete(pid);
+      scan.unreadable.forEach(note);
+    } else {
+      for (const pid of [...pending.keys()]) {
+        const kind = classifyPid(pid, needle);
+        if (kind === "match") return [pid];
+        if (kind === "unreadable") note(pid);
+        else pending.delete(pid);
+      }
+    }
+  }
+  return [];
+}
+
+async function waitUntilGone(scratchDir: string, timeoutMs: number): Promise<number[]> {
+  const deadline = Date.now() + timeoutMs;
+  let alive = findRunScratchProcesses(scratchDir);
+  while (alive.length > 0 && Date.now() < deadline) {
+    await sleep(DESCENDANT_POLL_MS);
+    alive = findRunScratchProcesses(scratchDir);
+  }
+  return alive;
+}
+
+/**
+ * SIGTERM, a pause, then SIGKILL, for every process tied to the scratch dir,
+ * repeated while new ones turn up. Returns the pids still there: after
+ * SIGKILL, or after TERMINATE_ROUNDS rounds of a job that keeps spawning.
+ */
+export async function terminateRunScratchProcesses(
+  scratchDir: string,
+  graceMs: number = DESCENDANT_TERM_GRACE_MS,
+): Promise<number[]> {
+  for (let round = 0; ; round++) {
+    const found = await quietScan(scratchDir);
+    if (found.length === 0 || round === TERMINATE_ROUNDS) return found;
+    for (const pid of found) {
+      try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
+    }
+    // SIGKILL only what got SIGTERM this round; a pid that turned up during the
+    // grace gets its own SIGTERM and grace in the next round.
+    const survivors = (await waitUntilGone(scratchDir, graceMs)).filter((pid) => found.includes(pid));
+    for (const pid of survivors) {
+      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    const remaining = survivors.length > 0
+      ? (await waitUntilGone(scratchDir, DESCENDANT_TERM_GRACE_MS)).filter((pid) => survivors.includes(pid))
+      : [];
+    if (remaining.length > 0) return remaining;
+  }
+}
+
 export async function cleanupHeartbeatRunScratch(input: {
   scratch: HeartbeatRunScratch;
   processGroupId?: number | null;
@@ -153,6 +299,20 @@ export async function cleanupHeartbeatRunScratch(input: {
   }
   if (input.isProcessGroupAlive?.(input.processGroupId) === true) {
     return { removed: false, dir, reason: "process_group_alive" };
+  }
+
+  // Nothing owns a descendant that left the run's process group (a tool job
+  // under `setsid`/`nohup`), and it may still write into the directory.
+  // A process that survives SIGKILL (uninterruptible sleep), or a job that keeps
+  // spawning, keeps the directory.
+  // A failed /proc scan is not "no processes": keep the directory as well.
+  try {
+    // The env carries `scratch.dir` verbatim (buildHeartbeatRunScratchEnv), not the resolved `dir`.
+    if ((await terminateRunScratchProcesses(input.scratch.dir)).length > 0) {
+      return { removed: false, dir, reason: "scratch_process_alive" };
+    }
+  } catch {
+    return { removed: false, dir, reason: "scratch_scan_failed" };
   }
 
   await input.beforeRemove?.();

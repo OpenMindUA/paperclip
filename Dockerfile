@@ -378,7 +378,7 @@ ARG CLI_TOOLS_CACHE_EPOCH=""
 # Pinned, unlike the other CLIs: its platform binary arrives as an optional
 # dependency copied into place by a postinstall. When that dependency fails to
 # download, npm still exits 0 and leaves a stub as /usr/local/bin/claude.
-ARG CLAUDE_CODE_VERSION=2.1.329
+ARG CLAUDE_CODE_VERSION=2.1.332
 WORKDIR /app
 # Tool and OS layer BEFORE the app copy: it references nothing from /app, and
 # the app copy changes on every commit — ordered the other way around, this

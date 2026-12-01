@@ -324,4 +324,46 @@ describeEmbeddedPostgres("dashboard service", () => {
       failedByErrorCode: {},
     });
   });
+
+  it("counts a run stopped for an issue reassignment as handed off, still inside other and total", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const day = utcDay(-1);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "ClaudeCoder",
+      role: "engineer",
+      status: "running",
+      adapterType: "claude_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const base = { companyId, agentId, invocationSource: "assignment" as const, createdAt: day };
+    await db.insert(heartbeatRuns).values([
+      { ...base, id: randomUUID(), status: "succeeded" },
+      { ...base, id: randomUUID(), status: "cancelled", errorCode: "issue_reassigned" },
+      { ...base, id: randomUUID(), status: "cancelled", errorCode: "issue_reassigned" },
+      { ...base, id: randomUUID(), status: "cancelled", errorCode: "cancelled" },
+    ]);
+
+    const summary = await dashboardService(db).summary(companyId);
+    const bucket = summary.runActivity.find((entry) => entry.date === utcDateKey(day));
+    expect(bucket).toMatchObject({
+      succeeded: 1,
+      failed: 0,
+      other: 3,
+      handedOff: 2,
+      total: 4,
+    });
+  });
 });

@@ -153,6 +153,7 @@ export function dashboardService(db: Db) {
             failed: 0,
             recovered: 0,
             other: 0,
+            handedOff: 0,
             total: 0,
             failedByErrorCode: {} as Record<string, number>,
           },
@@ -184,6 +185,7 @@ export function dashboardService(db: Db) {
           }
         } else {
           bucket.other += count;
+          if (status === "cancelled" && row.error_code === "issue_reassigned") bucket.handedOff += count;
         }
         bucket.total += count;
       }

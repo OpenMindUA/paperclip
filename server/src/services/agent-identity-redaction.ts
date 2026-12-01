@@ -1,5 +1,6 @@
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { createRunLogTokenRedactor } from "./run-log-token-redaction.js";
 
 /** Keep private material in memory only; do not copy it into run snapshots. */
 export function createAgentIdentityRedactor(privateKeyPem?: string) {
@@ -10,6 +11,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string) {
     ...privateKeyPem.split(/\r?\n/).filter(line => line && !line.startsWith("-----")),
   ])].sort((a, b) => b.length - a.length) : [];
   const pending = new Map<string, string>();
+  const tokens = createRunLogTokenRedactor();
   const deltaStreams = new Map<string, {
     scope: string; itemId?: string; payload: Record<string, unknown>; paths: string[];
   }>();
@@ -19,6 +21,9 @@ export function createAgentIdentityRedactor(privateKeyPem?: string) {
     // Hold only a suffix that could begin a secret. Separate buffers prevent
     // interleaved stdout/stderr from defeating matching across output chunks.
     chunk(stream: string, chunk: string): string {
+      return tokens.chunk(stream, redactor.valueChunk(stream, chunk));
+    },
+    valueChunk(stream: string, chunk: string): string {
       let text = (pending.get(stream) ?? "") + chunk;
       for (const value of values) text = text.split(value).join(REDACTED_EVENT_VALUE);
       let held = 0;
@@ -33,6 +38,10 @@ export function createAgentIdentityRedactor(privateKeyPem?: string) {
     },
     // An interrupted partial secret must not be flushed as plaintext.
     finish(stream: string): string {
+      const tail = redactor.valueFinish(stream);
+      return tokens.chunk(stream, tail) + tokens.finish(stream);
+    },
+    valueFinish(stream: string): string {
       const held = pending.get(stream);
       pending.delete(stream);
       // Ed25519 PEM/PKCS#8 values begin with fixed structural bytes. Preserve
@@ -50,7 +59,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string) {
         if (typeof entry === "string") {
           if (!/^(text|delta|output|patch)$/.test(field)) return redactor.redact(entry);
           const key = `${stream}:${path}`;
-          const output = redactor.chunk(key, entry);
+          const output = redactor.valueChunk(key, entry);
           if (pending.has(key)) paths.push(key);
           return output;
         }
@@ -80,7 +89,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string) {
         const primary = descriptor.paths.find(path => path === `${stream}:.text`) ?? descriptor.paths[0];
         let text = "";
         for (const path of descriptor.paths) {
-          const tail = redactor.finish(path);
+          const tail = redactor.valueFinish(path);
           if (path === primary) text = tail;
         }
         deltaStreams.delete(stream);

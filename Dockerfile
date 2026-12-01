@@ -184,6 +184,10 @@ ARG CLI_TOOLS_CACHE_EPOCH=""
 # dependency copied into place by a postinstall. When that dependency fails to
 # download, npm still exits 0 and leaves a stub as /usr/local/bin/claude.
 ARG CLAUDE_CODE_VERSION=2.1.329
+# mise, the task runner: pinned release binary checked against its sha256
+# (linux/amd64 only). Bump both together, never to "latest".
+ARG MISE_VERSION=2026.11.11
+ARG MISE_SHA256=be6f46a4cc3d5532acf359f163cf7ce80ceb43e5718d7b9049165a340fb02e2d
 WORKDIR /app
 # Tool and OS layer BEFORE the app copy: it references nothing from /app, and
 # the app copy changes on every commit — ordered the other way around, this
@@ -197,6 +201,14 @@ RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /paperclip \
   && chown node:node /paperclip
+
+RUN set -eux; \
+  curl -fsSLo /tmp/mise "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-x64"; \
+  echo "${MISE_SHA256}  /tmp/mise" | sha256sum -c -; \
+  install -m 0755 /tmp/mise /usr/local/bin/mise; \
+  rm -f /tmp/mise; \
+  v="$(mise --version)"; \
+  test "${v%% *}" = "${MISE_VERSION}"
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
@@ -237,7 +249,10 @@ ENV NODE_ENV=production \
   PAPERCLIP_DEPLOYMENT_MODE=authenticated \
   PAPERCLIP_DEPLOYMENT_EXPOSURE=private \
   OPENCODE_ALLOW_ALL_MODELS=true \
-  GEMINI_SANDBOX=false
+  GEMINI_SANDBOX=false \
+  MISE_PARANOID=config \
+  MISE_DATA_DIR=/paperclip/.local/share/mise \
+  MISE_CACHE_DIR=/paperclip/.cache/mise
 
 EXPOSE 3100
 

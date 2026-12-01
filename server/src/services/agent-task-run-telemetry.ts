@@ -120,6 +120,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   budget_blocked: "waiting_for_person",
   budget_hard_stop: "waiting_for_person",
   budget_exceeded: "waiting_for_person",
+  claude_spend_limit: "waiting_for_person",
   cancelled: "task_changed",
   operator_cancelled: "task_changed",
   operator_interrupted: "task_changed",

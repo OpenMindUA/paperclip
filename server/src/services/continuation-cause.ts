@@ -22,8 +22,8 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "acpx_auth_required", "codex_auth_required", "claude_auth_required", "provider_auth_failed", "hermes_gateway_auth_failed",
   // A configuration choice the person must change.
   "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
-  // Budget stops.
-  "budget_blocked", "budget_hard_stop", "budget_exceeded",
+  // Budget stops. A provider spend cap holds until a person raises it.
+  "budget_blocked", "budget_hard_stop", "budget_exceeded", "claude_spend_limit",
   // Provider usage limits that wait (and resume) as designed.
   "provider_quota", "provider_limit_wait", "native_provider_usage_limit",
   // An approval the person must give.

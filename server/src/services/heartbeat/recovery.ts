@@ -1,6 +1,6 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
-import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
+import { ORPHANED_RUN_LEASE_FAILURE_REASON, sharesRemoteWorkspaceInsteadOfSandbox } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { readNativeStartupCleanup, readNativeStartupContext } from "../native-runtime/native-startup-cleanup.js";
@@ -1803,7 +1803,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // A provider resource id names one physical sandbox. A different lease
       // row can still hold that same resource in a live status, so this sweep
       // must not tear down a sandbox that a different lease still owns.
-      if (lease.provider && lease.providerLeaseId) {
+      if (lease.provider && lease.providerLeaseId && !sharesRemoteWorkspaceInsteadOfSandbox(lease)) {
         const [otherOwner] = await db
           .select({ id: environmentLeases.id })
           .from(environmentLeases)

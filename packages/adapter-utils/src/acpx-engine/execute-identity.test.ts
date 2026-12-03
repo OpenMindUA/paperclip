@@ -299,3 +299,20 @@ describe("acpx session key length", () => {
     expect(buildSessionKey(identity, "ffffffffffffffff")).not.toBe(key);
   });
 });
+
+describe("ACPX host environment projection: mise", () => {
+  it("keeps MISE_PARANOID and drops other MISE_* variables", () => {
+    const inherited = {
+      PATH: "/usr/bin",
+      MISE_PARANOID: "config",
+      MISE_GITHUB_TOKEN: "mise-host-secret",
+    };
+    for (const agent of ["claude", "codex"]) {
+      expect(projectAcpxInheritedHostEnvironment(inherited, agent, true)).toEqual({
+        PATH: "/usr/bin",
+        MISE_PARANOID: "config",
+      });
+    }
+    expect(projectAcpxInheritedHostEnvironment(inherited, "claude", false)).toEqual({});
+  });
+});

@@ -631,6 +631,9 @@ const ACPX_INHERITED_HOST_ENV_KEYS = new Set([
   "HTTPS_PROXY",
   "NO_PROXY",
   "ALL_PROXY",
+  // Security posture, not a credential: `config` makes mise refuse a config
+  // file nobody trusted. Without it the agent shell runs an untrusted mise.toml.
+  "MISE_PARANOID",
 ]);
 
 const ACPX_INHERITED_PROVIDER_ENV_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
